@@ -138,7 +138,10 @@ Resources: about 0% CPU when idle, about 46 MB RSS (mostly shared AppKit pages),
   about 25 ms after any source change. When another process switches (as InstantFn does), it shows the *previous*
   language. Selecting the source a second time doesn't fix it (measured). **Custom Language Indicator** fixes this:
   InstantFn draws its own pill at the same spot, slightly larger (32×24 pt vs ~30×23 pt), and keeps it on top until
-  the system bubble's window is gone. It finds that window by reading window *bounds* only
+  the system bubble's window is gone. The pill appears only once that window is found (it shows up 15–40 ms after the
+  switch), so it never jumps; if none appears within 150 ms, the pill is shown under the caret for 1.2 s. The window
+  belongs to the app that owns the focused text field, which isn't always the frontmost app (floating panels from
+  other apps). InstantFn finds it by reading window *bounds* only
   (`CGWindowListCopyWindowInfo`; no screen capture, no extra permission). The system window is the pill plus an even
   shadow margin, centred on the caret's x and about 33 pt below the caret's top.
   **Hide macOS Language Indicator** is the no-Accessibility alternative: it writes the per-user preference

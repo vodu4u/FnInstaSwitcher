@@ -52,48 +52,53 @@ final class CursorIndicator {
         let gen = generation
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         axQueue.async {
-            let caret = CaretLocator.caretRect(frontmostPID: pid)
+            let found = CaretLocator.caret(frontmostPID: pid)
             DispatchQueue.main.async { [weak self] in
                 guard let self, gen == self.generation else { return }
-                guard let caret else { log.info("bubble skipped: caret not found"); return }
-                self.present(label: label, caret: caret, pid: pid, generation: gen)
+                guard let found else { log.info("bubble skipped: caret not found"); return }
+                self.bubble.label = label
+                self.panel.setContentSize(self.bubble.fittingSize)
+                self.track(owner: found.pid, caret: found.rect, generation: gen, started: Date(), systemSeen: false, shown: false)
             }
         }
     }
 
-    private func present(label: String, caret: CGRect, pid: pid_t?, generation gen: Int) {
-        bubble.label = label
-        let size = bubble.fittingSize
-        // Where macOS puts its own bubble: centered on the caret's x, ~33 pt below the
-        // caret's top (measured). Tracking below snaps to the exact spot if it differs.
-        place(center: CGPoint(x: caret.minX, y: caret.minY + 33.5), size: size)
-        panel.alphaValue = 1
-        panel.orderFrontRegardless()
-        track(pid: pid, caret: caret, generation: gen, started: Date(), systemSeen: false)
-    }
-
-    /// macOS draws its own bubble (with the *previous* language) inside the focused app
-    /// ~25 ms after the switch. We sit exactly on top of it and stay until it's gone.
+    /// macOS draws its own bubble (with the *previous* language) ~15–40 ms after the switch,
+    /// in a window of the app that owns the text field — not necessarily the frontmost app
+    /// (e.g. floating panels). Ours appears exactly on top of it and stays until it's gone,
+    /// so it never jumps. If no system bubble shows up within 150 ms, ours appears at the
+    /// usual spot under the caret and stays 1.2 s.
     /// Only window *bounds* are read, which needs no permission; nothing is captured.
-    private func track(pid: pid_t?, caret: CGRect, generation gen: Int, started: Date, systemSeen: Bool) {
+    private func track(owner: pid_t, caret: CGRect, generation gen: Int, started: Date, systemSeen: Bool, shown: Bool) {
         guard gen == generation else { return }
         let elapsed = -started.timeIntervalSinceNow
-        let system = pid.flatMap { Self.systemBubbleFrame(pid: $0, near: caret) }
+        let system = Self.systemBubbleFrame(pid: owner, near: caret)
+        var shown = shown
         if let system {
-            if !systemSeen { log.info("system bubble \(system.debugDescription, privacy: .public) caret \(caret.debugDescription, privacy: .public)") }
             // The system window is the pill plus an even shadow margin, so its center is the pill's.
-            place(center: CGPoint(x: system.midX, y: system.midY), size: panel.frame.size)
+            place(center: CGPoint(x: system.midX, y: system.midY))
+            if !shown { reveal(); shown = true }
+        } else if !systemSeen && !shown && elapsed > 0.15 {
+            log.info("no system bubble near caret \(caret.debugDescription, privacy: .public) (pid \(owner, privacy: .public))")
+            place(center: CGPoint(x: caret.minX, y: caret.minY + 33.5))   // measured: centered, ~33 pt below the caret's top
+            reveal(); shown = true
         }
         let seen = systemSeen || system != nil
-        let finished = seen ? system == nil : elapsed > 1.2   // no system bubble: show ours 1.2 s
-        if finished || elapsed > 4 { fadeOut(gen); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (seen ? 0.05 : 0.01)) { [weak self] in
-            self?.track(pid: pid, caret: caret, generation: gen, started: started, systemSeen: seen)
+        let finished = seen ? system == nil : elapsed > 1.35
+        if finished || elapsed > 4 { if shown { fadeOut(gen) }; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (shown ? 0.05 : 0.004)) { [weak self] in
+            self?.track(owner: owner, caret: caret, generation: gen, started: started, systemSeen: seen, shown: shown)
         }
+    }
+
+    private func reveal() {
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
     }
 
     /// `center` is in AX / window-list coordinates (top-left origin of the primary screen).
-    private func place(center c: CGPoint, size: NSSize) {
+    private func place(center c: CGPoint) {
+        let size = panel.frame.size
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         var origin = NSPoint(x: (c.x - size.width / 2).rounded(), y: (primaryHeight - c.y - size.height / 2).rounded())
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: c.x, y: primaryHeight - c.y)) }) {
@@ -152,8 +157,15 @@ private final class BubbleView: NSView {
 enum CaretLocator {
     private static var electronEnabled = Set<pid_t>()
 
+    /// The caret's rect and the pid of the app that owns the focused text field.
     /// Call only from one serial queue.
-    static func caretRect(frontmostPID: pid_t?) -> CGRect? {
+    static func caret(frontmostPID: pid_t?) -> (rect: CGRect, pid: pid_t)? {
+        var pid: pid_t = 0
+        guard let rect = caretRect(frontmostPID: frontmostPID, ownerPID: &pid), pid > 0 else { return nil }
+        return (rect, pid)
+    }
+
+    private static func caretRect(frontmostPID: pid_t?, ownerPID: inout pid_t) -> CGRect? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.1)
         guard let f = attribute(system, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else {
@@ -163,6 +175,7 @@ enum CaretLocator {
         }
         let focused = f as! AXUIElement
         AXUIElementSetMessagingTimeout(focused, 0.1)
+        AXUIElementGetPid(focused, &ownerPID)
         let role = attribute(focused, kAXRoleAttribute) as? String ?? "?"
         var range = CFRange()
         guard let rv = attribute(focused, kAXSelectedTextRangeAttribute), CFGetTypeID(rv) == AXValueGetTypeID(),
